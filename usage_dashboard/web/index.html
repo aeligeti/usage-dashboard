@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Available usage</title>
+  <script>
+    try {
+      const savedTheme = localStorage.getItem("usage-dashboard-theme");
+      if (savedTheme === "light" || savedTheme === "dark") {
+        document.documentElement.dataset.theme = savedTheme;
+      }
+    } catch (error) {}
+  </script>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body class="usage-body">
+  <main class="dashboard">
+    <header class="page-header">
+      <div class="title-block">
+        <h1>Available usage</h1>
+        <p class="status-line">
+          <span id="when" role="status">Loading...</span>
+          <span id="next-pick" hidden></span>
+        </p>
+      </div>
+      <div class="head-actions">
+        <div id="computers" class="tabs" role="tablist" aria-label="Show usage from"></div>
+        <button id="theme-toggle" type="button">Light mode</button>
+        <button id="refresh" type="button">Refresh</button>
+      </div>
+    </header>
+    <p id="banner" class="banner error" role="alert" hidden></p>
+    <section id="cards" class="board" role="tabpanel" aria-label="Provider usage" aria-busy="false"></section>
+  </main>
+  <script src="/app.js"></script>
+  <script>
+    const {pct, duration, tone, relative, absolute, el, redact, rememberIdentities} = window.UsageUI;
+    const themeToggle = document.querySelector("#theme-toggle");
+    function updateThemeLabel() {
+      themeToggle.textContent = document.documentElement.dataset.theme === "light" ? "Dark mode" : "Light mode";
+    }
+    updateThemeLabel();
+    themeToggle.addEventListener("click", () => {
+      const theme = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+      document.documentElement.dataset.theme = theme;
+      try { localStorage.setItem("usage-dashboard-theme", theme); } catch (error) {}
+      updateThemeLabel();
+    });
+    const cards = document.querySelector("#cards");
+    const when = document.querySelector("#when");
+    const refresh = document.querySelector("#refresh");
+    const computers = document.querySelector("#computers");
+    const banner = document.querySelector("#banner");
+    let generation = 0;
+    let controller = null;
+    let loadedComputer = "";
+    let fetchedAt = null;
+    let selectedId = "";
+
+    function selectComputer(id) {
+      selectedId = id;
+      cards.removeAttribute("aria-labelledby");
+      for (const tab of computers.children) {
+        const selected = tab.dataset.computer === selectedId;
+        tab.setAttribute("aria-selected", String(selected));
+        tab.tabIndex = selected ? 0 : -1;
+        if (selected) cards.setAttribute("aria-labelledby", tab.id);
+      }
+    }
+
+    function selectedLabel() {
+      return Array.from(computers.children).find(tab => tab.dataset.computer === selectedId)?.textContent || "";
+    }
+
+    function renderComputers(items) {
+      const content = document.createDocumentFragment();
+      for (const item of items) {
+        const tab = el("button", "tab", redact(item.label));
+        tab.type = "button";
+        tab.id = `computer-tab-${item.id}`;
+        tab.dataset.computer = item.id;
+        tab.setAttribute("role", "tab");
+        tab.setAttribute("aria-controls", "cards");
+        tab.setAttribute("aria-selected", "false");
+        tab.tabIndex = -1;
+        tab.addEventListener("click", () => {
+          if (selectedId !== item.id) {
+            selectComputer(item.id);
+            load(false);
+          }
+        });
+        tab.addEventListener("keydown", event => {
+          const tabs = Array.from(computers.children);
+          const index = tabs.findIndex(item => item.dataset.computer === selectedId);
+          let next;
+          if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
+          else if (event.key === "ArrowLeft") next = index < 0 ? tabs.length - 1 : (index - 1 + tabs.length) % tabs.length;
+          else if (event.key === "Home") next = 0;
+          else if (event.key === "End") next = tabs.length - 1;
+          else return;
+          event.preventDefault();
+          tabs[next].focus();
+          selectComputer(tabs[next].dataset.computer);
+          load(false);
+        });
+        content.append(tab);
+      }
+      computers.replaceChildren(content);
+    }
+
+    function showNotice(message) {
+      banner.textContent = redact(message);
+      banner.hidden = !message;
+    }
+
+    function updateTime() {
+      if (!loadedComputer || controller) return;
+      const ago = relative(fetchedAt);
+      when.textContent = ago ? `Updated ${ago}` : "Updated";
+      when.title = absolute(fetchedAt);
+    }
+
+    function resetText(window) {
+      if (Number.isFinite(window.remaining_percent) && window.remaining_percent >= 99.995) {
+        return "Quota available";
+      }
+      const remaining = duration(window.reset_in_seconds);
+      return remaining == null ? "No reset time" : `Refreshes in ${remaining}`;
+    }
+
+    function renderMeter(window) {
+      const track = el("div", "track");
+      const fill = el("div", `fill ${tone(window.remaining_percent)}`);
+      const value = window.remaining_percent;
+      const known = Number.isFinite(value);
+      fill.style.width = `${known ? Math.max(0, Math.min(100, value)) : 0}%`;
+      track.setAttribute("role", "meter");
+      track.setAttribute("aria-label", `${redact(window.label)} remaining`);
+      track.setAttribute("aria-valuemin", "0");
+      track.setAttribute("aria-valuemax", "100");
+      track.setAttribute("aria-valuenow", String(known ? Math.max(0, Math.min(100, value)) : 0));
+      track.setAttribute("aria-valuetext", known ? `${pct(value)} remaining` : "Usage unknown");
+      track.append(fill);
+      return track;
+    }
+
+    function renderWindow(window, label = window.label) {
+      const block = el("div", `window ${tone(window.remaining_percent)}`);
+      const row = el("div", "row");
+      const reset = el("div", "reset", resetText(window));
+      reset.title = absolute(window.resets_at);
+      const value = Number.isFinite(window.remaining_percent) ? pct(window.remaining_percent) : "-";
+      row.append(el("div", "label", redact(label)), reset, el("div", `left ${tone(window.remaining_percent)}`, value));
+      block.append(row, renderMeter(window));
+      return block;
+    }
+
+    function renderDetails(className, label, text) {
+      const details = el("details", className);
+      details.append(el("summary", "", label), el("div", "detail", redact(text)));
+      return details;
+    }
+
+    function render(data) {
+      rememberIdentities(data);
+      const content = document.createDocumentFragment();
+      for (const provider of data.providers || []) {
+        const lane = el("article", "lane");
+        const head = el("div", "lane-head");
+        const identity = el("div", "lane-id");
+        const heading = el("div", "provider-head");
+        heading.append(el("h2", "name", redact(provider.name)));
+        if (!provider.ok) heading.append(el("span", "badge bad", "Unavailable"));
+        identity.append(heading);
+        if (provider.plan) identity.append(el("div", "plan", redact(provider.plan)));
+        head.append(identity);
+        const meters = el("div", "meters");
+        lane.append(head, meters);
+        if (!provider.ok) {
+          meters.append(el("p", "error", redact(provider.error || "Usage is unavailable.")));
+        } else {
+          const windows = provider.windows || [];
+          const tightest = windows.filter(window => Number.isFinite(window.remaining_percent))
+            .reduce((lowest, window) => !lowest || window.remaining_percent < lowest.remaining_percent ? window : lowest, null);
+          if (tightest) {
+            const hero = el("div", "hero");
+            const meta = el("div", "hero-meta", `${redact(tightest.label)} | ${resetText(tightest)}`);
+            meta.title = absolute(tightest.resets_at);
+            hero.append(el("div", `hero-value ${tone(tightest.remaining_percent)}`, `${pct(tightest.remaining_percent)} left`), meta);
+            head.append(hero);
+          }
+          if (!windows.length) {
+            meters.append(el("p", "empty", "No usage limits reported."));
+          }
+          if (windows.length) {
+            const groups = new Map();
+            for (const window of windows) {
+              const parts = redact(window.label).split(/ [\u00b7|] /);
+              const group = parts.length > 1 ? parts.shift() : null;
+              const groupDescription = window.detail && (window.detail.startsWith("Models within this group") || window.detail.startsWith("For paid Pro"));
+              let target = meters;
+              if (group) {
+                if (!groups.has(group)) {
+                  const section = el("section", "quota-group");
+                  section.setAttribute("aria-label", group);
+                  section.append(el("h3", "group-header", group));
+                  const limits = el("div", "group-windows");
+                  section.append(limits);
+                  meters.append(section);
+                  groups.set(group, {section, limits, descriptions: new Set()});
+                }
+                const entry = groups.get(group);
+                target = entry.limits;
+                if (groupDescription && !entry.descriptions.has(window.detail)) {
+                  entry.section.append(renderDetails("group-details", "About this limit", window.detail));
+                  entry.descriptions.add(window.detail);
+                }
+              }
+              const block = renderWindow(window, parts.join(" | "));
+              if (window === tightest) block.classList.add("is-tightest");
+              if (window.detail && !(group && groupDescription)) {
+                block.append(renderDetails("window-details", "Details", window.detail));
+              }
+              target.append(block);
+            }
+          }
+        }
+        const notes = provider.notes || [];
+        if (notes.length) {
+          const details = el("details", "provider-notes");
+          details.append(el("summary", "", `Usage notes (${notes.length})`));
+          for (const note of notes) details.append(el("p", "note", redact(note)));
+          head.append(details);
+        }
+        if (!provider.ok || meters.querySelectorAll(":scope > .window, :scope > .quota-group").length > 2) {
+          lane.classList.add("is-wide");
+        }
+        content.append(lane);
+      }
+      if (!content.childNodes.length) content.append(el("p", "empty", "No usage reported on this computer."));
+      cards.replaceChildren(content);
+      fetchedAt = data.fetched_at;
+    }
+
+    function showLoading() {
+      const content = document.createDocumentFragment();
+      const skeleton = el("article", "lane skeleton");
+      skeleton.setAttribute("aria-hidden", "true");
+      const head = el("div", "lane-head");
+      head.append(el("div", "name", "Loading usage..."));
+      const meters = el("div", "meters");
+      meters.append(el("div", "skeleton-line"));
+      skeleton.append(head, meters);
+      content.append(skeleton);
+      cards.replaceChildren(content);
+    }
+
+    async function load(fresh, automatic = false) {
+      if (automatic && (document.hidden || controller || !selectedId)) return;
+      const current = ++generation;
+      if (controller) controller.abort();
+      controller = null;
+      const selected = selectedId;
+      const keepResults = selected && selected === loadedComputer;
+      if (!keepResults) {
+        loadedComputer = "";
+        fetchedAt = null;
+        cards.replaceChildren();
+      }
+      showNotice("");
+      when.title = "";
+      if (!selected) {
+        when.textContent = "Choose a computer to see its usage.";
+        refresh.disabled = false;
+        refresh.textContent = "Refresh";
+        cards.setAttribute("aria-busy", "false");
+        return;
+      }
+      controller = new AbortController();
+      refresh.disabled = true;
+      refresh.textContent = "Refreshing...";
+      cards.setAttribute("aria-busy", "true");
+      when.textContent = `${keepResults ? "Refreshing" : "Loading"} ${selectedLabel()} usage...`;
+      if (!keepResults) showLoading();
+      try {
+        const query = new URLSearchParams({computer: selected});
+        if (fresh) query.set("fresh", "1");
+        const response = await fetch("/api/usage?" + query, {signal: controller.signal});
+        const data = await response.json();
+        if (current !== generation) return;
+        if (!response.ok) throw new Error("Usage unavailable.");
+        render(data);
+        loadedComputer = selected;
+      } catch (error) {
+        if (current !== generation) return;
+        if (!keepResults) cards.replaceChildren();
+        showNotice(`${keepResults ? "Showing the last successful update. " : ""}Usage unavailable. Use Refresh to retry.`);
+        if (!keepResults) when.textContent = "Usage unavailable.";
+      } finally {
+        if (current === generation) {
+          controller = null;
+          refresh.disabled = false;
+          refresh.textContent = "Refresh";
+          cards.setAttribute("aria-busy", "false");
+          updateTime();
+        }
+      }
+    }
+
+    async function initialize() {
+      computers.replaceChildren();
+      selectedId = "";
+      refresh.disabled = true;
+      try {
+        const response = await fetch("/api/device");
+        if (!response.ok) throw new Error("Computer list unavailable.");
+        const data = await response.json();
+        rememberIdentities(data);
+        const items = data.computers || [];
+        renderComputers(items);
+        selectComputer(data.default_computer || "");
+        await load(false);
+      } catch (error) {
+        when.textContent = "Computer list unavailable.";
+        showNotice("Computer list unavailable. Use Refresh to retry.");
+        refresh.disabled = false;
+      }
+    }
+
+    async function loadNextPick() {
+      const target = document.querySelector("#next-pick");
+      try {
+        const response = await fetch("/api/router");
+        if (!response.ok) throw new Error("Router unavailable.");
+        const data = await response.json();
+        const pick = data.auto_short || {};
+        if (!pick.ok || !pick.display_name) {
+          target.textContent = "Auto model: none available";
+        } else {
+          const left = Number.isFinite(pick.remaining_percent) ? ` (${pct(pick.remaining_percent)} left)` : "";
+          target.textContent = `Auto model: ${redact(pick.display_name)}${left}`;
+        }
+        target.title = redact(pick.reason || "");
+        target.hidden = false;
+      } catch (error) {
+        target.hidden = true;
+      }
+    }
+
+    refresh.addEventListener("click", () => { loadNextPick(); return computers.children.length ? load(true) : initialize(); });
+    initialize();
+    loadNextPick();
+    setInterval(() => load(false, true), 60000);
+    setInterval(() => { if (!document.hidden) loadNextPick(); }, 60000);
+  </script>
+</body>
+</html>

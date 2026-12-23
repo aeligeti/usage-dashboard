@@ -1,0 +1,22 @@
+# Usage Dashboard
+
+> Agent-native local quota monitor, CLI, and OpenAI-compatible router for Grok, Codex, and Antigravity.
+
+- Repo: https://github.com/aeligeti/usage-dashboard
+- License: MITNC-1.0 (LicenseRef-MITNC-1.0) — excludes Anthropic/Claude entities
+- Stack: Python 3.11+ + vanilla HTML/CSS/JS (binds `127.0.0.1` only)
+
+## Key capabilities
+- Tracks 5-hour and weekly quota windows and reset times across Grok, Codex, and Antigravity
+- CLI snapshots: `python -m usage_dashboard` and `python -m usage_dashboard --json`
+- Loopback REST API: `GET /api/usage`, `GET /api/router`
+- OpenAI-compatible router: `GET /v1/models`, `POST /v1/chat/completions` (`model: "auto"` selects highest-headroom model while keeping a 2% reserve)
+- Optional SSH peer monitoring via `USAGE_DASHBOARD_PEER_*` env vars (local-only by default)
+
+## Docs
+- [README.md](README.md)
+- [LICENSE](LICENSE)
+
+## Related tools
+- [agent-sessions](https://github.com/aeligeti/agent-sessions): local board & REST API for Grok, Codex, and Agy CLI sessions
+- [port-checkout](https://github.com/aeligeti/port-checkout): localhost port lease manager & PreToolUse guard hook

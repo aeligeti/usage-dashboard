@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Budget chat</title>
+  <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/vendor/github-dark.min.css">
+</head>
+<body class="chat-body">
+  <main class="chat-shell">
+  <div class="topbar">
+    <a class="brand" href="/">Available usage</a>
+    <nav aria-label="Main navigation">
+      <a href="/">Usage</a>
+      <a href="/chat" aria-current="page">Chat</a>
+    </nav>
+  </div>
+    <header class="page-header">
+      <div>
+        <h1>Budget chat</h1>
+        <div class="sub" id="status" role="status">Reading the Antigravity catalog…</div>
+      </div>
+      <button id="clear" type="button">New chat</button>
+    </header>
+    <section class="pools" id="pools" aria-label="Remaining model budgets"></section>
+    <div class="controls chat-controls">
+      <label for="model">Model <select id="model" disabled><option value="auto">Auto, fullest pool</option></select></label>
+      <label for="mode">Reply <select id="mode" disabled>
+        <option value="short">Measured, about 1,000 tokens</option>
+        <option value="fill">Token max under the remaining budget</option>
+      </select></label>
+      <button id="retry" type="button" hidden>Retry catalog</button>
+    </div>
+    <section class="log" id="log" role="log" aria-label="Conversation" aria-live="polite" aria-relevant="additions" aria-busy="false">
+      <p class="empty" id="empty">Ask a question to start. Auto chooses the available model with the fullest budget pool.</p>
+    </section>
+    <form class="composer" id="form">
+      <textarea id="prompt" aria-label="Message" aria-describedby="composer-hint" placeholder="Ask the model with the most budget left." rows="2" required></textarea>
+      <button class="primary" id="send" type="submit" disabled>Send</button>
+    </form>
+    <p class="composer-hint" id="composer-hint">Ctrl / ⌘ + Enter to send. Enter adds a new line.</p>
+  </main>
+  <script src="/vendor/marked.min.js"></script>
+  <script src="/vendor/purify.min.js"></script>
+  <script src="/vendor/highlight.min.js"></script>
+  <script src="/app.js"></script>
+  <script>
+    const { pct, tone, absolute, el } = window.UsageUI;
+    const scrub = (value) => window.UsageUI && window.UsageUI.redact ? window.UsageUI.redact(value) : String(value ?? "");
+    const status = document.querySelector("#status");
+    const pools = document.querySelector("#pools");
+    const model = document.querySelector("#model");
+    const mode = document.querySelector("#mode");
+    const log = document.querySelector("#log");
+    const form = document.querySelector("#form");
+    const prompt = document.querySelector("#prompt");
+    const send = document.querySelector("#send");
+    const clear = document.querySelector("#clear");
+    const retry = document.querySelector("#retry");
+    const empty = document.querySelector("#empty");
+    const turns = [];
+    let catalog = null;
+    let sending = false;
+    let loading = false;
+
+    function showStatus(message, error = false) {
+      status.textContent = scrub(message);
+      status.classList.toggle("error", error);
+    }
+
+    function updateControls() {
+      model.disabled = mode.disabled = sending || loading || !catalog;
+      send.disabled = sending || loading || !catalog || !prompt.value.trim();
+      clear.disabled = sending;
+      retry.disabled = sending || loading;
+      prompt.readOnly = sending;
+      send.textContent = sending ? "Asking…" : "Send";
+      log.setAttribute("aria-busy", String(sending));
+    }
+
+    function scrollToBottom() {
+      log.scrollTop = log.scrollHeight;
+    }
+
+    function addTurn(role, text, meta) {
+      const node = el("article", `turn ${role}`);
+      const body = el("div", role === "assistant" ? "body markdown" : "body");
+      if (role === "assistant" && window.marked && window.DOMPurify) {
+        body.innerHTML = DOMPurify.sanitize(marked.parse(text, { gfm: true }), { USE_PROFILES: { html: true } });
+        for (const link of body.querySelectorAll("a[href]")) {
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+        }
+        if (window.hljs) {
+          for (const code of body.querySelectorAll("pre code")) hljs.highlightElement(code);
+        }
+      } else {
+        body.textContent = text;
+      }
+      node.append(body);
+      if (meta) node.append(el("div", "meta", scrub(meta)));
+      empty.hidden = true;
+      log.append(node);
+      return node;
+    }
+
+    function describe() {
+      if (!catalog || sending || loading) return;
+      const fill = mode.value === "fill";
+      if (model.value === "auto") {
+        const row = fill ? catalog.auto_fill : catalog.auto_short;
+        showStatus(row ? [row.display_name, row.reason].filter(Boolean).join(". ") : "No model is available.", !row || !row.ok);
+        return;
+      }
+      const chosen = (catalog.models || []).find(item => item.id === model.value);
+      if (!chosen) {
+        showStatus("That model is not available.", true);
+        return;
+      }
+      const cap = fill ? chosen.allowance_fill : chosen.allowance_short;
+      showStatus(cap
+        ? `${chosen.display_name}. This reply can use ${cap.toLocaleString()} output tokens. ${pct(chosen.remaining_percent)} left.`
+        : `${chosen.display_name} is inside the reserve.`, !cap);
+    }
+
+    function renderPools() {
+      pools.replaceChildren();
+      for (const pool of catalog.pools || []) {
+        const card = el("div", "pool");
+        card.append(el("b", tone(pool.remaining_percent), `${pct(pool.remaining_percent)} left`));
+        card.append(el("span", "", (pool.models || []).map(scrub).join(" · ")));
+        if (pool.resets_at) card.title = `Resets ${absolute(pool.resets_at)}`;
+        pools.append(card);
+      }
+    }
+
+    async function load() {
+      if (loading) return;
+      loading = true;
+      updateControls();
+      try {
+        const response = await fetch("/api/router");
+        const data = await response.json();
+        if (!response.ok) throw new Error(scrub(data.error) || "Catalog unavailable.");
+        window.UsageUI.rememberIdentities(data);
+        catalog = data;
+        const current = model.value || "auto";
+        model.replaceChildren();
+        const auto = el("option", "", "Auto, fullest pool");
+        auto.value = "auto";
+        model.append(auto);
+        for (const item of data.models || []) {
+          const option = el("option", "", `${scrub(item.display_name)} · ${pct(item.remaining_percent)} left`);
+          option.value = item.id;
+          model.append(option);
+        }
+        model.value = [...model.options].some(option => option.value === current) ? current : "auto";
+        renderPools();
+        retry.hidden = true;
+      } finally {
+        loading = false;
+        updateControls();
+      }
+      describe();
+    }
+
+    async function refreshCatalog() {
+      try {
+        await load();
+      } catch (error) {
+        retry.hidden = false;
+        showStatus(`Budget refresh failed: ${scrub(error.message)}${catalog ? " Showing the last known budgets." : " Retry to enable chat."}`, true);
+      }
+    }
+
+    model.addEventListener("change", describe);
+    mode.addEventListener("change", describe);
+    prompt.addEventListener("input", updateControls);
+    retry.addEventListener("click", refreshCatalog);
+    clear.addEventListener("click", () => {
+      if (sending) return;
+      turns.length = 0;
+      log.replaceChildren(empty);
+      empty.hidden = false;
+      prompt.value = "";
+      updateControls();
+      describe();
+      prompt.focus();
+    });
+    prompt.addEventListener("keydown", event => {
+      if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.isComposing) {
+        event.preventDefault();
+        if (!send.disabled) form.requestSubmit();
+      }
+    });
+
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      const draft = prompt.value;
+      const text = draft.trim();
+      if (!text || sending || loading || !catalog) return;
+      sending = true;
+      updateControls();
+      const userTurn = addTurn("user", text);
+      const pending = el("article", "turn assistant");
+      pending.append(el("div", "muted", "Thinking…"));
+      log.append(pending);
+      prompt.value = "";
+      scrollToBottom();
+      showStatus(mode.value === "fill" ? "Asking, up to the token ceiling…" : "Asking…");
+      let answered = false;
+      try {
+        const response = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ messages: [...turns, { role: "user", content: text }], model: model.value, fill: mode.value === "fill" }),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(scrub(data.error) || "The model did not answer.");
+        if (typeof data.text !== "string") throw new Error("The model returned an invalid reply.");
+        const decision = data.decision || {};
+        const usage = data.usage || {};
+        const bits = [scrub(decision.display_name), scrub(decision.reason)];
+        if (usage.totalTokenCount) bits.push(`${usage.totalTokenCount.toLocaleString()} tokens`);
+        if (data.dropped_messages) bits.push(`Left ${data.dropped_messages} older messages out of the context window`);
+        const follow = log.scrollHeight - log.scrollTop - log.clientHeight < 100;
+        addTurn("assistant", data.text, bits.filter(Boolean).join(" · "));
+        turns.push({ role: "user", content: text }, { role: "assistant", content: data.text });
+        answered = true;
+        pending.remove();
+        if (follow) scrollToBottom();
+      } catch (error) {
+        userTurn.remove();
+        pending.remove();
+        empty.hidden = turns.length > 0;
+        prompt.value = draft;
+        showStatus(`Message failed: ${scrub(error.message)} Your draft is ready to retry.`, true);
+      } finally {
+        sending = false;
+        updateControls();
+        prompt.focus();
+      }
+      if (answered) await refreshCatalog();
+    });
+
+    refreshCatalog();
+  </script>
+</body>
+</html>
