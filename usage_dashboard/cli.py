@@ -18,18 +18,7 @@ def main(argv: list[str] | None = None) -> int:
     serve = sub.add_parser("serve", help="Serve the local dashboard on 127.0.0.1.")
     serve.add_argument("--port", type=int, default=8765)
     serve.add_argument("--open", action="store_true", help="Open the dashboard in a browser.")
-    sub.add_parser("account", help="Create the private Google-account file.")
     args = parser.parse_args(argv)
-    if args.command == "account":
-        from usage_dashboard.google_login import parse_account_text, prepare_account_file
-
-        path = prepare_account_file()
-        saved = parse_account_text(path.read_text())
-        print(f"Write the Google address in {path}")
-        print("One address on its own line. The file is mode 600 and is not printed here.")
-        print("An address is already saved." if saved else "The file is ready for the address.")
-        print("Then run: python -m usage_dashboard")
-        return 0
     if args.command == "serve":
         from usage_dashboard.server import serve
 

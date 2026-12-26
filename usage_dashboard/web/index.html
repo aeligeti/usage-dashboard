@@ -21,7 +21,6 @@
         <h1>Available usage</h1>
         <p class="status-line">
           <span id="when" role="status">Loading...</span>
-          <span id="next-pick" hidden></span>
         </p>
       </div>
       <div class="head-actions">
@@ -328,31 +327,9 @@
       }
     }
 
-    async function loadNextPick() {
-      const target = document.querySelector("#next-pick");
-      try {
-        const response = await fetch("/api/router");
-        if (!response.ok) throw new Error("Router unavailable.");
-        const data = await response.json();
-        const pick = data.auto_short || {};
-        if (!pick.ok || !pick.display_name) {
-          target.textContent = "Auto model: none available";
-        } else {
-          const left = Number.isFinite(pick.remaining_percent) ? ` (${pct(pick.remaining_percent)} left)` : "";
-          target.textContent = `Auto model: ${redact(pick.display_name)}${left}`;
-        }
-        target.title = redact(pick.reason || "");
-        target.hidden = false;
-      } catch (error) {
-        target.hidden = true;
-      }
-    }
-
-    refresh.addEventListener("click", () => { loadNextPick(); return computers.children.length ? load(true) : initialize(); });
+    refresh.addEventListener("click", () => { return computers.children.length ? load(true) : initialize(); });
     initialize();
-    loadNextPick();
     setInterval(() => load(false, true), 60000);
-    setInterval(() => { if (!document.hidden) loadNextPick(); }, 60000);
   </script>
 </body>
 </html>

@@ -15,7 +15,7 @@ CHROME = shutil.which("google-chrome") or shutil.which("chromium")
 
 @unittest.skipUnless(CHROME, "Chrome is required for responsive layout checks")
 class ResponsiveTests(unittest.TestCase):
-    def test_dashboard_and_chat_fit_viewports(self):
+    def test_dashboard_fits_viewports(self):
         windows = [{"label": f"{family} models · {period}", "remaining_percent": 73.45,
                     "reset_in_seconds": 18000,
                     "detail": "Models within this group: " + "Long model name " * 30}
@@ -30,16 +30,13 @@ class ResponsiveTests(unittest.TestCase):
         device = {"default_computer": "desktop", "computers": [
             {"id": "desktop", "label": "Desktop workstation"},
             {"id": "laptop", "label": "Laptop computer with a long name"}]}
-        catalog = {"models": [{"id": "model", "display_name": "Model " * 20}],
-                   "pools": [{"remaining_percent": 73.45, "models": ["LongModelName" * 30]}] * 5}
         mock = f"""<script>
         window.fetch = async (url) => ({{ok: true, json: async () =>
-          url.includes('/api/device') ? {json.dumps(device)} :
-          url.includes('/api/router') ? {json.dumps(catalog)} : {json.dumps(usage)} }});
+          url.includes('/api/device') ? {json.dumps(device)} : {json.dumps(usage)} }});
         </script>"""
         frames = []
         cases = [(320, 740), (390, 844), (768, 1024), (900, 700), (1440, 900), (844, 390)]
-        for page in ("index.html", "chat.html"):
+        for page in ("index.html",):
             source = (WEB / page).read_text()
             source = re.sub(r'<link[^>]*>', '', source)
             source = re.sub(r'<script src="[^"]+"></script>', '', source)
@@ -50,11 +47,11 @@ class ResponsiveTests(unittest.TestCase):
         measure = """<script>setTimeout(() => {
           const results = [...document.querySelectorAll('iframe')].map(frame => {
             const doc = frame.contentDocument, width = frame.contentWindow.innerWidth;
-            const bad = [...doc.querySelectorAll('.lane,.meters,.quota-group,.pool,.composer,.chat-controls')]
+            const bad = [...doc.querySelectorAll('.lane,.meters,.quota-group')]
               .filter(node => {const r = node.getBoundingClientRect(); return r.left < -1 || r.right > width + 1})
               .map(node => node.className);
             return {case: frame.title, width, overflow: doc.documentElement.scrollWidth > width, bad,
-                    rendered: !!doc.querySelector('.lane:not(.skeleton),.pool')};
+                    rendered: !!doc.querySelector('.lane:not(.skeleton)')};
           });
           const output = document.createElement('pre'); output.id = 'results';
           output.textContent = JSON.stringify(results); document.body.replaceChildren(output);
@@ -73,7 +70,7 @@ class ResponsiveTests(unittest.TestCase):
         match = re.search(r'<pre id="results">(.*?)</pre>', run.stdout, re.S)
         self.assertIsNotNone(match, run.stdout[-1000:])
         results = json.loads(html.unescape(match.group(1)))
-        self.assertEqual(len(results), 12)
+        self.assertEqual(len(results), 6)
         for result in results:
             with self.subTest(viewport=result['case']):
                 self.assertTrue(result['rendered'], result)

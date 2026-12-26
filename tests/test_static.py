@@ -17,7 +17,6 @@ class StaticTests(unittest.TestCase):
     def test_usage_page_contract(self):
         index = (server.WEB / "index.html").read_text(encoding="utf-8")
         css = (server.WEB / "app.css").read_text(encoding="utf-8")
-        chat = (server.WEB / "chat.html").read_text(encoding="utf-8")
         app_js = (server.WEB / "app.js").read_text(encoding="utf-8")
         for text in ('class="usage-body"', 'id="computers"', 'role="tablist"',
                      'id="cards"', 'class="board"', "lane", "lane-head", "meters",
@@ -26,7 +25,7 @@ class StaticTests(unittest.TestCase):
                 self.assertIn(text, index)
         for text in ('href="/chat"', "<select", 'id="summary"', 'id="computer"', "Chat always",
                      "details.open", 'class="card-top"', "provider.account", "client_device.name",
-                     'class="account"'):
+                     'class="account"', 'id="next-pick"', '/api/router'):
             with self.subTest(removed=text):
                 self.assertNotIn(text, index)
         self.assertIn("body.usage-body", css)
@@ -36,23 +35,14 @@ class StaticTests(unittest.TestCase):
             "CSS should configure responsive quota grid columns",
         )
         self.assertIn("body.usage-body .quota-group", css)
-        self.assertIn('href="/chat"', chat)
         self.assertIn("redact", app_js)
         self.assertIn("window.UsageUI", app_js)
 
     def test_pages_match_disk(self):
-        for url, filename in (("/", "index.html"), ("/index.html", "index.html"),
-                              ("/chat", "chat.html"), ("/chat.html", "chat.html")):
+        for url, filename in (("/", "index.html"), ("/index.html", "index.html")):
             with self.subTest(url=url):
                 self.assertEqual(server.static_file(url),
                                  ("text/html; charset=utf-8", (server.WEB / filename).read_bytes()))
-
-    def test_vendor_assets_match_disk(self):
-        for filename in ("marked.min.js", "purify.min.js", "highlight.min.js", "github-dark.min.css"):
-            with self.subTest(filename=filename):
-                kind = "text/css" if filename.endswith(".css") else "text/javascript"
-                self.assertEqual(server.static_file("/vendor/" + filename),
-                                 (kind + "; charset=utf-8", (server.WEB / "vendor" / filename).read_bytes()))
 
     def test_shared_assets_are_read_per_request(self):
         with TemporaryDirectory() as directory, patch.object(server, "WEB", Path(directory)):
@@ -65,7 +55,7 @@ class StaticTests(unittest.TestCase):
                     self.assertEqual(server.static_file("/" + filename), (kind + "; charset=utf-8", b"updated"))
 
     def test_rejected_paths(self):
-        for url in ("", "index.html", "//index.html", "/other.html", "/server.py", "/web/index.html",
+        for url in ("/chat", "/chat.html", "/vendor/marked.min.js", "", "index.html", "//index.html", "/other.html", "/server.py", "/web/index.html",
                     "/api/device", "/api/usage", "/api/router", "/v1/models", "/app.js/extra",
                     "/../server.py", "/vendor/../app.js", "/vendor/a..js", "/vendor/dir/file.js",
                     "/vendor\\marked.min.js", "/vendor/a\\b.js", "/vendor/file.js/", "/vendor/",
@@ -77,7 +67,7 @@ class StaticTests(unittest.TestCase):
 
     def test_missing_files_and_directories_are_rejected(self):
         with TemporaryDirectory() as directory, patch.object(server, "WEB", Path(directory)):
-            for url in ("/", "/chat.html", "/app.css", "/app.js", "/vendor/missing.js"):
+            for url in ("/", "/app.css", "/app.js"):
                 with self.subTest(url=url):
                     self.assertIsNone(server.static_file(url))
             (server.WEB / "app.js").mkdir()
@@ -100,24 +90,24 @@ class StaticTests(unittest.TestCase):
         handler = object.__new__(server.Handler)
         handler.path = path
         handler._send = Mock()
-        handler._json = Mock()
         return handler
 
     def test_get_serves_static_with_query_and_returns_404(self):
-        handler = self.handler("/chat.html?view=full")
+        handler = self.handler("/index.html?view=full")
         handler.do_GET()
-        handler._send.assert_called_once_with(200, *server.static_file("/chat.html"))
-        handler = self.handler("/missing.html")
-        handler.do_GET()
-        handler._send.assert_called_once_with(404, "text/plain; charset=utf-8", b"Not found")
+        handler._send.assert_called_once_with(200, *server.static_file("/index.html"))
+        for url in ("/missing.html", "/chat", "/chat.html", "/api/router", "/v1/models"):
+            with self.subTest(url=url):
+                handler = self.handler(url)
+                handler.do_GET()
+                handler._send.assert_called_once_with(404, "text/plain; charset=utf-8", b"Not found")
 
     def test_api_routes_take_precedence(self):
         computer = next(iter(server.COMPUTERS))
         device = {"name": computer}
         with patch.object(server, "static_file") as static, \
                 patch.object(server, "request_device", return_value=device), \
-                patch.object(server, "usage_on", return_value={"accounts": []}) as usage, \
-                patch.object(server, "snapshot", return_value={"models": [{"id": "example"}]}):
+                patch.object(server, "usage_on", return_value={"accounts": []}) as usage:
             for url in ("/api/device", f"/api/usage?computer={computer}&fresh=1"):
                 with self.subTest(url=url):
                     handler = self.handler(url)
@@ -126,20 +116,15 @@ class StaticTests(unittest.TestCase):
                     self.assertEqual((status, kind), (200, "application/json; charset=utf-8"))
                     self.assertEqual(json.loads(body)["client_device"], device)
             usage.assert_called_once_with(computer, fresh=True)
-            for url in ("/api/router", "/v1/models"):
-                with self.subTest(url=url):
-                    handler = self.handler(url)
-                    handler.do_GET()
-                    handler._json.assert_called_once()
-                    self.assertIn("models" if url == "/api/router" else "data",
-                                  handler._json.call_args.args[0]())
             static.assert_not_called()
 
     def test_post_does_not_serve_static(self):
         with patch.object(server, "static_file") as static:
-            handler = self.handler("/app.js")
-            handler.do_POST()
-            handler._send.assert_called_once_with(404, "text/plain; charset=utf-8", b"Not found")
+            for url in ("/app.js", "/api/chat", "/v1/chat/completions"):
+                with self.subTest(url=url):
+                    handler = self.handler(url)
+                    handler.do_POST()
+                    handler._send.assert_called_once_with(404, "text/plain; charset=utf-8", b"Not found")
             static.assert_not_called()
 
 

@@ -64,7 +64,7 @@ test("quota formatting preserves unknown, zero and threshold values", () => {
 });
 
 test("inline page scripts parse", () => {
-  for (const filename of ["index.html", "chat.html"]) {
+  for (const filename of ["index.html"]) {
     const html = readFileSync(join(web, filename), "utf8");
     for (const [, script] of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
       new vm.Script(script, {filename});

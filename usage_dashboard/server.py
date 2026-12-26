@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,16 +10,6 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from usage_dashboard.devices import COMPUTERS, usage_on
-from usage_dashboard.http_util import HttpStatusError
-from usage_dashboard.openai_compat import (
-    chat_completion,
-    error_body,
-    flatten_messages,
-    models_payload,
-    requested_output_cap,
-    sse_body,
-)
-from usage_dashboard.router import ask, snapshot
 
 try:
     from device_context import request_device
@@ -34,11 +23,10 @@ WEB = Path(__file__).with_name("web")
 def static_file(url_path: str) -> tuple[str, bytes] | None:
     if ".." in url_path or "\\" in url_path:
         return None
-    pages = {"/": "index.html", "/index.html": "index.html",
-             "/chat": "chat.html", "/chat.html": "chat.html"}
+    pages = {"/": "index.html", "/index.html": "index.html"}
     if url_path in pages:
         relative = pages[url_path]
-    elif url_path in {"/app.css", "/app.js"} or re.fullmatch(r"/vendor/[A-Za-z0-9._-]+\.(?:css|js)", url_path):
+    elif url_path in {"/app.css", "/app.js"}:
         relative = url_path[1:]
     else:
         return None
@@ -77,12 +65,6 @@ class Handler(BaseHTTPRequestHandler):
                 status = 503
             self._send(status, "application/json; charset=utf-8", json.dumps(body).encode())
             return
-        if parsed.path == "/api/router":
-            self._json(lambda: snapshot())
-            return
-        if parsed.path == "/v1/models":
-            self._json(lambda: models_payload([item["id"] for item in snapshot()["models"]]))
-            return
         static = static_file(parsed.path)
         if static is not None:
             self._send(200, *static)
@@ -90,80 +72,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, "text/plain; charset=utf-8", b"Not found")
 
     def do_POST(self) -> None:  # noqa: N802
-        path = urlparse(self.path).path
-        if path == "/v1/chat/completions":
-            self._openai_chat()
-            return
-        if path != "/api/chat":
-            self._send(404, "text/plain; charset=utf-8", b"Not found")
-            return
-        try:
-            payload = self._read_json()
-            messages = _messages(payload.get("messages"))
-        except ValueError as exc:
-            self._send(400, "application/json; charset=utf-8", json.dumps({"error": str(exc)}).encode())
-            return
-
-        def run():
-            return ask(messages, model=str(payload.get("model") or "auto"), fill=bool(payload.get("fill")))
-
-        self._json(run)
-
-    def _openai_chat(self) -> None:
-        try:
-            payload = self._read_json(4_000_000)
-            messages = flatten_messages(payload.get("messages"))
-        except ValueError as exc:
-            self._openai_error(400, str(exc))
-            return
-        model = str(payload.get("model") or "auto")
-
-        def run():
-            return ask(messages, model=model, fill=True, output_cap=requested_output_cap(payload))
-
-        try:
-            result = run()
-        except HttpStatusError as exc:
-            self._openai_error(exc.status or 502, str(exc))
-            return
-        except ValueError as exc:
-            self._openai_error(400, str(exc))
-            return
-        answered = (result.get("decision") or {}).get("model_id") or model
-        text = result.get("text") or ""
-        usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
-        if payload.get("stream"):
-            self._send(200, "text/event-stream; charset=utf-8", sse_body(text, answered, usage))
-            return
-        self._send(200, "application/json; charset=utf-8", json.dumps(chat_completion(text, answered, usage)).encode())
-
-    def _openai_error(self, status: int, message: str) -> None:
-        self._send(status, "application/json; charset=utf-8", json.dumps(error_body(message)).encode())
-
-    def _json(self, produce) -> None:
-        try:
-            body = produce()
-            status = 200
-        except HttpStatusError as exc:
-            body = {"error": str(exc)}
-            status = exc.status or 502
-        except ValueError as exc:
-            body = {"error": str(exc)}
-            status = 400
-        self._send(status, "application/json; charset=utf-8", json.dumps(body).encode())
-
-    def _read_json(self, limit: int = 1_000_000) -> dict:
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > limit:
-            raise ValueError("Message is too large.")
-        raw = self.rfile.read(length) if length else b"{}"
-        try:
-            payload = json.loads(raw.decode() or "{}")
-        except json.JSONDecodeError as exc:
-            raise ValueError("Message was not JSON.") from exc
-        if not isinstance(payload, dict):
-            raise ValueError("Expected an object.")
-        return payload
+        self._send(404, "text/plain; charset=utf-8", b"Not found")
 
     def _send(self, status: int, content_type: str, body: bytes) -> None:
         try:
@@ -180,34 +89,13 @@ class Handler(BaseHTTPRequestHandler):
         return
 
 
-def _messages(value: object) -> list[dict]:
-    if not isinstance(value, list) or not value:
-        raise ValueError("Write a message first.")
-    if len(value) > 40:
-        raise ValueError("This chat keeps at most 40 turns.")
-    messages = []
-    for item in value:
-        if not isinstance(item, dict):
-            raise ValueError("Each turn needs a role and text.")
-        role = item.get("role")
-        content = item.get("content")
-        if role not in {"user", "assistant"} or not isinstance(content, str) or not content.strip():
-            raise ValueError("Each turn needs user or assistant text.")
-        if len(content) > 100_000:
-            raise ValueError("One turn is longer than 100,000 characters.")
-        messages.append({"role": role, "content": content})
-    return messages
-
-
 def _warmup() -> None:
     from usage_dashboard.collect import collect
-    from usage_dashboard.router import load_catalog
 
-    for fn in (collect, load_catalog):
-        try:
-            fn()
-        except Exception:
-            pass
+    try:
+        collect()
+    except Exception:
+        pass
 
 
 def serve(port: int = 8765, open_browser: bool = False) -> None:
